@@ -137,6 +137,8 @@ def _arguments_for(schema: dict) -> dict:
 # mode before any request, so it needs a real ticket number.
 _EXTRA_ARGUMENTS = {
     "milestone_update": {"attributes": {"description": "x"}},
+    # ticket_id or ticket_ids: the schema requires neither, the handler one of them
+    "ticket_changelog": {"ticket_id": 1},
     "ticket_check_list": {"values": "1"},
     "user_activity": {"date_from": "2026-01-01", "username": "u"},
     "wiki_search": {"query": "xyz"},

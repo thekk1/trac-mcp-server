@@ -90,7 +90,7 @@ TICKET_READ_TOOLS = [
     ),
     types.Tool(
         name="ticket_changelog",
-        description="Get ticket change history. Use this to investigate who changed what and when. Comment content is returned as stored: TracWiki, byte-for-byte.",
+        description="Get ticket change history, of one ticket (ticket_id) or of up to 50 in one call (ticket_ids). Use this to investigate who changed what and when. Comment content is returned as stored: TracWiki, byte-for-byte.",
         annotations=types.ToolAnnotations(
             readOnlyHint=True,
             destructiveHint=False,
@@ -105,8 +105,13 @@ TICKET_READ_TOOLS = [
                     "description": "Ticket number to get history for",
                     "minimum": 1,
                 },
+                "ticket_ids": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 1},
+                    "maxItems": 50,
+                    "description": "Several tickets in one call instead of ticket_id, up to 50, read with system.multicall: one entry per ticket in tickets, with changelog or error",
+                },
             },
-            "required": ["ticket_id"],
         },
     ),
     types.Tool(
@@ -579,36 +584,8 @@ async def _handle_get(
     )
 
 
-async def _handle_changelog(
-    client: TracClient, args: dict
-) -> types.CallToolResult:
-    """Handle ticket_changelog."""
-    ticket_id = args.get("ticket_id")
-    if not ticket_id:
-        return build_error_response(
-            "validation_error",
-            "ticket_id is required",
-            "Provide ticket_id parameter.",
-        )
-
-    format_error = reject_removed_conversion_args(args)
-    if format_error is not None:
-        return format_error
-
-    # Get changelog
-    changelog = await run_sync(client.get_ticket_changelog, ticket_id)
-
-    if not changelog:
-        return types.CallToolResult(
-            content=[
-                types.TextContent(
-                    type="text",
-                    text=f"No changelog entries for ticket #{ticket_id}",
-                )
-            ],
-            structuredContent={"changelog": [], "ticket_id": ticket_id},
-        )
-
+def _format_changelog(changelog: list) -> tuple[list[str], list[dict]]:
+    """Text lines and structured rows of one ticket's change log."""
     # Format entries
     # Changelog format: [[timestamp, author, field, oldvalue, newvalue, permanent], ...]
     entries = []
@@ -695,6 +672,46 @@ async def _handle_changelog(
             }
         )
 
+    return entries, changelog_json
+
+
+CHANGELOG_MAX_TICKETS = 50
+CHANGELOG_MULTICALL_BATCH = 25
+
+
+async def _handle_changelog(
+    client: TracClient, args: dict
+) -> types.CallToolResult:
+    """Handle ticket_changelog."""
+    if args.get("ticket_ids") is not None:
+        return await _handle_changelogs(client, args)
+    ticket_id = args.get("ticket_id")
+    if not ticket_id:
+        return build_error_response(
+            "validation_error",
+            "ticket_id is required (or ticket_ids for several tickets)",
+            "Provide ticket_id, or ticket_ids for several tickets.",
+        )
+
+    format_error = reject_removed_conversion_args(args)
+    if format_error is not None:
+        return format_error
+
+    # Get changelog
+    changelog = await run_sync(client.get_ticket_changelog, ticket_id)
+
+    if not changelog:
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"No changelog entries for ticket #{ticket_id}",
+                )
+            ],
+            structuredContent={"changelog": [], "ticket_id": ticket_id},
+        )
+
+    entries, changelog_json = _format_changelog(changelog)
     response_text = f"Changelog for ticket #{ticket_id}:\n" + "\n".join(
         entries
     )
@@ -704,6 +721,81 @@ async def _handle_changelog(
         structuredContent={
             "changelog": changelog_json,
             "ticket_id": ticket_id,
+        },
+    )
+
+
+async def _handle_changelogs(
+    client: TracClient, args: dict
+) -> types.CallToolResult:
+    """ticket_changelog with ticket_ids: every change log in system.multicall batches."""
+    raw = args.get("ticket_ids")
+    if (
+        not isinstance(raw, list)
+        or not raw
+        or not all(
+            isinstance(t, int) and not isinstance(t, bool) and t >= 1
+            for t in raw
+        )
+    ):
+        return build_error_response(
+            "validation_error",
+            "ticket_ids must be a non-empty list of ticket numbers",
+            "Provide ticket_ids as a list of integers, e.g. [12, 15].",
+        )
+    if len(raw) > CHANGELOG_MAX_TICKETS:
+        return build_error_response(
+            "validation_error",
+            f"ticket_ids has {len(raw)} tickets, at most {CHANGELOG_MAX_TICKETS} per call",
+            "Split the list into several calls.",
+        )
+    if args.get("ticket_id") is not None:
+        return build_error_response(
+            "validation_error",
+            "give ticket_id or ticket_ids, not both",
+            "Put every ticket into ticket_ids.",
+        )
+    format_error = reject_removed_conversion_args(args)
+    if format_error is not None:
+        return format_error
+
+    ids = list(dict.fromkeys(raw))
+    logs = await run_sync(
+        client._batched_multicall,
+        ids,
+        CHANGELOG_MULTICALL_BATCH,
+        lambda tid: [
+            {"methodName": "ticket.changeLog", "params": [tid]}
+        ],
+        lambda tid, values: values[0] or [],
+        lambda items: client._fetch_each(
+            items, client.get_ticket_changelog
+        ),
+    )
+    sections = []
+    tickets = []
+    for tid in ids:
+        if tid not in logs:
+            sections.append(
+                f"Changelog for ticket #{tid}: not readable (no such ticket or no permission)"
+            )
+            tickets.append({"ticket_id": tid, "error": "not readable"})
+            continue
+        entries, changelog_json = _format_changelog(logs[tid])
+        sections.append(
+            f"Changelog for ticket #{tid}:\n"
+            + ("\n".join(entries) if entries else "- no entries")
+        )
+        tickets.append({"ticket_id": tid, "changelog": changelog_json})
+    failed = sum(1 for t in tickets if "error" in t)
+    return types.CallToolResult(
+        content=[
+            types.TextContent(type="text", text="\n\n".join(sections))
+        ],
+        structuredContent={
+            "count": len(tickets),
+            "failed": failed,
+            "tickets": tickets,
         },
     )
 
