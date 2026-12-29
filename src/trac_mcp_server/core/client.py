@@ -25,6 +25,7 @@ from .faults import (
     unwrap_tracrpc_fault,
 )
 from .scope import ScopedSession, scope_for
+from .term import passages
 from .wiki_search import BM25, Section, search_pages, split_sections
 
 logger = logging.getLogger(__name__)
@@ -302,6 +303,9 @@ WIKI_FETCH_BATCH_PAGES = 50
 # Tickets read per ``system.multicall`` (one ``ticket.get`` each) in
 # ``get_tickets`` (Trac /trac_mcp_server #158).
 TICKET_FETCH_BATCH = 50
+
+# Tickets with their change logs per system.multicall in a text search.
+TICKET_TEXT_BATCH = 25
 
 # Milestones read per ``system.multicall`` (one ``ticket.milestone.get``
 # each) in ``get_milestones``.
@@ -705,6 +709,46 @@ class TracClient:
         Search for tickets using a query string.
         """
         return self._rpc_request("ticket", "query", query)
+
+    def search_ticket_text(self, words: list[str]) -> list[int]:
+        """Numbers of the tickets Trac's own search finds, newest first.
+
+        ``search.performSearch`` wants every word somewhere in the
+        ticket's fields, or all of them in one comment, as part of a word
+        and without regard to case. It also finds ticket attachments by
+        name and description; those count for their ticket.
+        """
+        query = " ".join(f'"{w}"' for w in words)
+        rows = self._rpc_request(
+            "search", "performSearch", query, ["ticket"]
+        )
+        ids = set()
+        for row in rows or []:
+            m = re.search(r"/ticket/(\d+)(?:[/#?]|$)", str(row[0]))
+            if m:
+                ids.add(int(m[1]))
+        return sorted(ids, reverse=True)
+
+    def read_ticket_texts(
+        self, ids: list[int]
+    ) -> dict[int, tuple[Any, list]]:
+        """``{id: (ticket, change log)}``, batched through ``system.multicall``."""
+        return self._batched_multicall(
+            ids,
+            TICKET_TEXT_BATCH,
+            lambda tid: [
+                {"methodName": "ticket.get", "params": [tid]},
+                {"methodName": "ticket.changeLog", "params": [tid]},
+            ],
+            lambda tid, values: (values[0], values[1] or []),
+            lambda items: self._fetch_each(
+                items,
+                lambda tid: (
+                    self.get_ticket(tid),
+                    self.get_ticket_changelog(tid) or [],
+                ),
+            ),
+        )
 
     def get_ticket(self, ticket_id: int) -> Any:
         """
@@ -1706,6 +1750,34 @@ class TracClient:
                 ):
                     self._wiki_scope_index.popitem(last=False)
         return search_pages(index, query)
+
+    def find_wiki_term(
+        self, parts: list[str], prefix: str | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """``{page name: {"in_name", "passages", "modified"}}`` of the
+        pages that hold the whole term (see ``core.term``) in their name
+        or text. Reads the page cache that ``search_wiki_pages`` has just
+        brought up to date."""
+        found: dict[str, dict[str, Any]] = {}
+        with self._wiki_cache_lock:
+            pages = [
+                (name, page)
+                for name, page in self._wiki_cache.items()
+                if name.startswith(prefix or "")
+            ]
+        for name, page in pages:
+            text = "\n".join(
+                f"{s.heading}\n{s.body}" for s in page.sections
+            )
+            hits = passages(text, parts)
+            in_name = bool(passages(name, parts))
+            if hits or in_name:
+                found[name] = {
+                    "in_name": in_name,
+                    "passages": hits,
+                    "modified": page.modified,
+                }
+        return found
 
     def _refresh_wiki_cache(self) -> None:
         """Bring the page cache up to date (caller holds the lock).

@@ -14,11 +14,13 @@ import xmlrpc.client
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import mcp.types as types
 
 from ...core.async_utils import run_local, run_sync, run_sync_limited
 from ...core.client import TracClient
+from ...core.term import term_parts, term_words
 from ...core.wiki_search import tokenize
 from .errors import (
     build_error_response,
@@ -61,7 +63,7 @@ WIKI_READ_TOOLS = [
     ),
     types.Tool(
         name="wiki_search",
-        description="Ranked keyword search (BM25) over wiki page names and text. The query is split into words (compound and CamelCase names also into their parts); pages with more of the rarer words rank higher. It is not a phrase match. `prefix` filters before ranking. Snippets are as stored: TracWiki, byte-for-byte.",
+        description="Search wiki page names and text. Pages that hold the whole term come alone, with passage, date and URL; space, '-' and '_' are the same, case is ignored, a version may stand up to 500 characters from the name. If no page holds the whole term, or with match 'words', pages are ranked by the single words (BM25). Snippets are as stored: TracWiki.",
         annotations=types.ToolAnnotations(
             readOnlyHint=True,
             destructiveHint=False,
@@ -73,7 +75,13 @@ WIKI_READ_TOOLS = [
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search words (required). Matched word by word, ranked; not a phrase",
+                    "description": "Term or search words (required), without quotes or operators",
+                },
+                "match": {
+                    "type": "string",
+                    "enum": ["term", "words"],
+                    "default": "term",
+                    "description": "'term': only pages with the whole term, if there are any; 'words': every page with any of the words, ranked",
                 },
                 "prefix": {
                     "type": "string",
@@ -362,6 +370,35 @@ async def _handle_search(
         client.search_wiki_pages, query, prefix or None
     )
 
+    whole = {}
+    if args.get("match", "term") == "term":
+        whole = await run_sync(
+            client.find_wiki_term, term_parts(query), prefix or None
+        )
+    others = 0
+    if whole:
+        # The whole term in the page name first, then by rank; a page
+        # the ranking does not know (a term of stopwords) comes last.
+        rank = {r["name"]: i for i, r in enumerate(results)}
+        others = sum(1 for r in results if r["name"] not in whole)
+        base = client.config.trac_url.rstrip("/")
+        results = [
+            {
+                "name": name,
+                "url": f"{base}/wiki/{quote(name)}",
+                "modified": hit["modified"],
+                "snippet": "\n  ".join(hit["passages"])
+                or "(in the page name)",
+            }
+            for name, hit in sorted(
+                whole.items(),
+                key=lambda p: (
+                    not p[1]["in_name"],
+                    rank.get(p[0], len(rank)),
+                ),
+            )
+        ]
+
     if not results:
         if prefix:
             message = f"No wiki pages found matching query with prefix '{prefix}'."
@@ -391,6 +428,14 @@ async def _handle_search(
         name = result.get("name", "")
         snippet = result.get("snippet", "")
         score = result.get("score", 0.0)
+        if whole:
+            day = str(result["modified"] or "")[:8]
+            if len(day) == 8:
+                day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+            formatted.append(
+                f"**{name}** (modified {day}) - {result['url']}\n  {snippet}"
+            )
+            continue
         formatted.append(f"**{name}** (score {score:.2f})\n  {snippet}")
 
     # Build response
@@ -404,9 +449,24 @@ async def _handle_search(
             f"(showing {showing_start}-{showing_end})"
         )
 
+    if whole:
+        response_lines[0] += " with the whole term"
+    elif (
+        args.get("match", "term") == "term"
+        and len(term_words(query)) > 1
+    ):
+        response_lines[0] += (
+            ", none with the whole term; ranked by its single words"
+        )
     response_lines[0] += ":"
     response_lines.append("")
     response_lines.extend(formatted)
+    if others:
+        response_lines.append("")
+        response_lines.append(
+            f"{others} more pages hold only some of the words; "
+            "match='words' lists them."
+        )
 
     # Add next cursor if there are more results
     if offset + limit < total:

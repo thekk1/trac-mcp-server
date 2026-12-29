@@ -264,7 +264,7 @@ def test_each_hit_shows_its_score_and_a_stored_snippet(mock_config):
     client = make_client(mock_config, wiki)
     [hit] = client.search_wiki_pages("needle")
     assert set(hit) == {"name", "score", "snippet"}
-    out = search(client, "needle").content[0].text
+    out = search(client, "needle", match="words").content[0].text
     assert f"**Page** (score {hit['score']:.2f})" in out
     assert "The needle is in this '''bold''' line." in out
     assert hit["snippet"] in text

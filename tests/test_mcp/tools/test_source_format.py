@@ -522,7 +522,10 @@ class TestUndeclaredReadIsVerbatim(unittest.TestCase):
                 {"name": "P", "snippet": READ_BAIT_LINE}
             ]
             result = asyncio.run(
-                _handle_wiki_search(self.mock_client, {"query": "bait"})
+                _handle_wiki_search(
+                    self.mock_client,
+                    {"query": "bait", "match": "words"},
+                )
             )
             self.assertIn(READ_BAIT_LINE, result.content[0].text)
 

@@ -183,6 +183,8 @@ gate off the text line reads
 
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
+| `text` | string | No | - | Term to find in summary, description, comments, keywords, custom fields and attachment names, whole and without quotes. Case is ignored, space, `-` and `_` are the same; a version may stand up to 500 characters from the name. Each hit names where it was found (`found_in`), with the passage. Tickets of every status are searched unless `query` narrows them |
+| `match` | string | No | `"term"` | Only with `text`. `term`: the whole term; `words`: also tickets that hold its words apart or inside longer words |
 | `query` | string | No | `"status!=closed"` | Trac query string (e.g., `status=new`, `owner=alice`, `status!=closed&keywords~=urgent`) |
 | `max_results` | integer | No | `10` | Maximum results to return (min: 1, max: 100) |
 
@@ -587,7 +589,8 @@ With an `action` and a non-empty `resolution`, the tool looks up the action's in
 
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
-| `ticket_id` | integer | **Yes** | - | Ticket number to get history for (minimum: 1) |
+| `ticket_id` | integer | No | - | Ticket number to get history for (minimum: 1) |
+| `ticket_ids` | array | No | - | Several tickets in one call instead of `ticket_id`, up to 50 |
 
 **Success Response:**
 ```json
@@ -1928,7 +1931,7 @@ The text only; the tool returns no `structuredContent`.
 
 ## wiki_search
 
-**Description:** Ranked keyword search (BM25) over wiki page names and text. The query is split into words (compound and CamelCase names also into their parts); pages with more of the rarer words rank higher. It is not a phrase match. `prefix` filters before ranking. Snippets are as stored: TracWiki, byte-for-byte.
+**Description:** Finds the pages that hold the whole `query` in name or text, with passage, date and URL; space, `-` and `_` are the same, case is ignored, a version may stand up to 500 characters from the name. If there is none, or with `match` `words`: ranked keyword search (BM25) over wiki page names and text. The query is split into words (compound and CamelCase names also into their parts); pages with more of the rarer words rank higher. It is not a phrase match. `prefix` filters before ranking. Snippets are as stored: TracWiki, byte-for-byte.
 
 Every page with a positive score is returned, best first (ties by page name), so `limit` (up to 50) and `cursor` page through the whole ranked list. Each hit shows its score to two decimals. The server keeps a cache of page text per instance and identity: the first search reads every page, later ones re-read only pages that are new or edited.
 
@@ -1937,6 +1940,7 @@ Every page with a positive score is returned, best first (ties by page name), so
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 | `query` | string | **Yes** | - | Search words; matched word by word and ranked, not a phrase |
+| `match` | string | No | `"term"` | `term`: only the pages with the whole term in name or text, if there are any, with passage, date and URL; `words`: every page with any of the words, ranked |
 | `prefix` | string | No | - | Only pages whose name starts with this prefix (namespace filter); applied before ranking |
 | `limit` | integer | No | `10` | Maximum results per page (min: 1, max: 50) |
 | `cursor` | string | No | - | Pagination cursor from previous response |

@@ -6,6 +6,7 @@ automatic Markdown conversion, and structured error responses.
 """
 
 import re
+import time
 import xmlrpc.client
 from typing import Any
 
@@ -16,8 +17,9 @@ from ...core.async_utils import (
     run_sync,
     run_sync_limited,
 )
-from ...core.client import TracClient
+from ...core.client import TICKET_TEXT_BATCH, TracClient
 from ...core.faults import is_missing_method_fault
+from ...core.term import passages, term_parts, term_words
 from .errors import build_error_response, format_timestamp
 from .registry import ToolSpec
 from .source_format import reject_removed_conversion_args
@@ -31,7 +33,7 @@ DEFAULT_MAX_COMMENTS = 50
 TICKET_READ_TOOLS = [
     types.Tool(
         name="ticket_search",
-        description="Search tickets with filtering by status, owner, and keywords. Returns ticket IDs with summaries, status, owner, milestone and their web URLs.",
+        description="Search tickets: text finds a term in summary, description, comments, keywords and attachment names in one call; query filters by fields such as status, owner or milestone. Both can be combined. Returns ticket IDs with summaries, status, owner, milestone and their web URLs.",
         annotations=types.ToolAnnotations(
             readOnlyHint=True,
             destructiveHint=False,
@@ -41,6 +43,16 @@ TICKET_READ_TOOLS = [
         inputSchema={
             "type": "object",
             "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Term to find, whole and without quotes or operators, e.g. 'web app 1.2.2'. Case is ignored, space, '-' and '_' are the same; a version may stand up to 500 characters from the name. Each hit names where it was found and the passage. Without query, tickets of every status are searched",
+                },
+                "match": {
+                    "type": "string",
+                    "enum": ["term", "words"],
+                    "default": "term",
+                    "description": "Only with text. 'term': the whole term; 'words': also tickets that hold its words apart or inside longer words",
+                },
                 "query": {
                     "type": "string",
                     "description": "Trac query string (e.g., 'status=new', 'owner=alice', 'status!=closed&keywords~=urgent'). Default: 'status!=closed' (open tickets)",
@@ -164,11 +176,147 @@ def _ticket_url(client: TracClient, ticket_id: int) -> str:
     return f"{client.config.trac_url.rstrip('/')}/ticket/{ticket_id}"
 
 
+# A text search reads the tickets Trac finds, newest first, and stops at
+# the number or time below; MCP clients give a call about 60 seconds.
+TEXT_MAX_TICKETS = 300
+TEXT_SECONDS = 35
+
+_QUOTED_VALUE = re.compile(r'=\s*(["\'])([^"\'&]*)\1(?=&|$)')
+
+
+def _unquote(query: str) -> str:
+    """Trac takes quotes in a query literally: summary~="a b" finds nothing."""
+    return _QUOTED_VALUE.sub(r"=\2", query)
+
+
+def _found_in(
+    attrs: dict, log: list, parts: list[str]
+) -> list[dict[str, str]]:
+    """Where a ticket holds the term: field or comment, with a passage."""
+    places = [
+        (name, str(attrs.get(name) or ""))
+        for name in ("summary", "description", "keywords")
+    ]
+    for entry in log:
+        if entry[2] == "comment" and entry[4]:
+            number = str(entry[3] or "").rsplit(".", 1)[-1]
+            places.append((f"comment {number}".strip(), str(entry[4])))
+        elif entry[2] == "attachment" and entry[4]:
+            places.append(("attachment", str(entry[4])))
+    known = {"summary", "description", "keywords", "reporter", "cc"}
+    places += [
+        (name, value)
+        for name, value in attrs.items()
+        if name not in known and isinstance(value, str)
+    ]
+    return [
+        {"in": where, "passage": hits[0]}
+        for where, text in places
+        if (hits := passages(text, parts))
+    ]
+
+
+async def _handle_text_search(
+    client: TracClient, args: dict
+) -> types.CallToolResult:
+    """ticket_search with text: Trac's search, then the whole term checked."""
+    text = str(args["text"])
+    words, parts = term_words(text), term_parts(text)
+    if not words:
+        return build_error_response(
+            "validation_error",
+            "text holds no words",
+            "Provide the term to search for.",
+        )
+    any_words = args.get("match", "term") == "words"
+    limit = min(max(1, args.get("max_results", 10)), 100)
+    started = time.monotonic()
+    ids = await run_sync(client.search_ticket_text, words)
+    if args.get("query"):
+        query = _unquote(args["query"])
+        if "max=" not in query:
+            query += "&max=0"
+        allowed = set(await run_sync(client.search_tickets, query))
+        ids = [tid for tid in ids if tid in allowed]
+    tickets: list[dict[str, Any]] = []
+    apart = unread = done = 0
+    todo = ids[:TEXT_MAX_TICKETS]
+    while (
+        done < len(todo) and time.monotonic() - started < TEXT_SECONDS
+    ):
+        batch = todo[done : done + TICKET_TEXT_BATCH]
+        done += len(batch)
+        read = await run_sync(client.read_ticket_texts, batch)
+        for tid in batch:
+            if tid not in read:
+                unread += 1
+                continue
+            ticket, log = read[tid]
+            attrs = ticket[3]
+            found = _found_in(attrs, log, parts)
+            if not found:
+                apart += 1
+                if not any_words:
+                    continue
+            tickets.append(
+                {
+                    "id": tid,
+                    "summary": attrs.get("summary") or "",
+                    "status": attrs.get("status") or "",
+                    "owner": attrs.get("owner") or "",
+                    "milestone": attrs.get("milestone") or "",
+                    "modified": format_timestamp(ticket[2]),
+                    "url": _ticket_url(client, tid),
+                    "found_in": found[:3],
+                }
+            )
+    not_checked = len(ids) - done + unread
+    # The term in the summary first; within that, newest first.
+    tickets.sort(
+        key=lambda t: (
+            not any(f["in"] == "summary" for f in t["found_in"])
+        )
+    )
+    shown = tickets[:limit]
+    lines = [
+        f"Found {len(tickets)} tickets with '{' '.join(words)}'"
+        + (f" (showing {limit})" if len(tickets) > limit else "")
+        + ":"
+    ]
+    for t in shown:
+        lines.append(
+            f"- #{t['id']}: {t['summary']} (status: {t['status']}, owner: {t['owner']}, "
+            f"milestone: {t['milestone']}, modified: {t['modified']}) - {t['url']}"
+        )
+        lines += [f"  {f['in']}: {f['passage']}" for f in t["found_in"]]
+    if apart and not any_words:
+        lines.append(
+            f"\n{apart} more tickets hold these words only apart from each other "
+            "or inside longer words; match='words' lists them."
+        )
+    if not_checked:
+        lines.append(
+            f"\nNot checked: {not_checked} tickets. Narrow the search with query."
+        )
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text="\n".join(lines))],
+        structuredContent={
+            "tickets": shown,
+            "total": len(tickets),
+            "showing": len(shown),
+            "words_apart": apart,
+            "not_checked": not_checked,
+        },
+    )
+
+
 async def _handle_search(
     client: TracClient, args: dict
 ) -> types.CallToolResult:
     """Handle ticket_search."""
-    query = args.get("query", "status!=closed")
+    if str(args.get("text") or "").strip():
+        return await _handle_text_search(client, args)
+    query = _unquote(args.get("query", "status!=closed"))
     max_results = args.get("max_results", 10)
 
     # Ensure max_results is within bounds

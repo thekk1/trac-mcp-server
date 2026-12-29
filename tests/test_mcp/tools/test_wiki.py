@@ -328,7 +328,8 @@ class TestHandleSearch(unittest.TestCase):
             # Call handler with limit=2
             result = asyncio.run(
                 _handle_search(
-                    self.mock_client, {"query": "test", "limit": 2}
+                    self.mock_client,
+                    {"match": "words", "query": "test", "limit": 2},
                 )
             )
 
@@ -367,7 +368,11 @@ class TestHandleSearch(unittest.TestCase):
             result = asyncio.run(
                 _handle_search(
                     self.mock_client,
-                    {"query": "test", "prefix": "User/"},
+                    {
+                        "match": "words",
+                        "query": "test",
+                        "prefix": "User/",
+                    },
                 )
             )
 
@@ -391,7 +396,10 @@ class TestHandleSearch(unittest.TestCase):
         ) as mock_run_sync:
             mock_run_sync.return_value = []
             result = asyncio.run(
-                _handle_search(self.mock_client, {"query": "test"})
+                _handle_search(
+                    self.mock_client,
+                    {"match": "words", "query": "test"},
+                )
             )
             mock_run_sync.assert_called_once_with(
                 self.mock_client.search_wiki_pages, "test", None
@@ -409,7 +417,11 @@ class TestHandleSearch(unittest.TestCase):
             result = asyncio.run(
                 _handle_search(
                     self.mock_client,
-                    {"query": "test", "prefix": "User/"},
+                    {
+                        "match": "words",
+                        "query": "test",
+                        "prefix": "User/",
+                    },
                 )
             )
             self.assertEqual(
