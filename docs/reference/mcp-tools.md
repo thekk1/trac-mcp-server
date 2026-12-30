@@ -32,7 +32,7 @@ too -- that is where it matters most, since "ticket does not exist" and
 
 Every write that stores TracWiki (`ticket_create`, `ticket_update`,
 `ticket_comment_edit`, `ticket_comment_reply`, `wiki_create`, `wiki_update`,
-`wiki_file_push`, `milestone_create`, `milestone_update`, and per item
+`wiki_edit`, `wiki_file_push`, `milestone_create`, `milestone_update`, and per item
 `ticket_batch_create` / `ticket_batch_update`) passes through the write-time
 link gate, which refuses a write carrying a broken link with
 `link_check_failed`. The gate has a daemon-wide emergency off switch,
@@ -2033,7 +2033,7 @@ Every page with a positive score is returned, best first (ties by page name), so
 
 ## wiki_update
 
-**Description:** Update an existing wiki page. Requires the version you read: it is checked against the page's current version immediately before the write, and a stale one is refused with version_conflict. Content is TracWiki and is stored byte-for-byte -- nothing is converted, so hand-authored markup survives exactly as written.
+**Description:** Replace the whole content of an existing wiki page. To change, add or remove part of a page use wiki_edit, which leaves the rest untouched. Requires the version you read: it is checked against the page's current version immediately before the write, and a stale one is refused with version_conflict. Content is TracWiki and is stored byte-for-byte -- nothing is converted, so hand-authored markup survives exactly as written.
 
 **Parameters:**
 
@@ -2103,6 +2103,48 @@ The version named is the page's current version, re-read after the no-op, so whe
   }
 }
 ```
+
+---
+
+## wiki_edit
+
+**Description:** Change part of an existing wiki page: each edit replaces `old_text`, which must occur exactly once in the page, with `new_text`. The server reads the page and stores the result, so everything outside the edits stays byte-for-byte as it was; the caller never sends the page content. All edits are stored together as one new version, or none is.
+
+**Parameters:**
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `page_name` | string | **One of** | - | Wiki page name to edit |
+| `page` | string | **One of** | - | Alias for `page_name`; pass one of the two |
+| `edits` | array | **Yes** | - | 1 to 50 objects `{old_text, new_text}`, applied in order. An empty `new_text` deletes `old_text`; to insert, repeat a neighbouring line in both |
+| `version` | integer | No | - | The version you read; the edit is refused if the page has changed since (minimum: 1) |
+| `target_cap` | integer | No | `50` | As for `wiki_update` (minimum: 1, maximum: 500) |
+| `comment` | string | No | - | Change comment |
+
+Each edit object:
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `old_text` | string | **Yes** | - | Text in the page, verbatim TracWiki, with enough context to occur only once |
+| `new_text` | string | **Yes** | - | Replacement, TracWiki; empty deletes `old_text` |
+
+**Success Response:** the line of `wiki_update`, then the stored change as a unified diff (cut after 6000 characters):
+```json
+{
+  "type": "text",
+  "text": "Updated wiki page 'DevelopmentGuide' to version 6"
+}
+```
+
+The write is `wiki_update`'s: the version read at the start of the call is checked again before the write, so a page changed in between is refused with `version_conflict`, and the link gate checks the resulting page.
+
+**Line ends:** on a page stored with CRLF, `old_text` with plain line ends still matches, and `new_text` is stored with CRLF.
+
+**Error Responses:**
+
+- **validation_error:** an `old_text` is not in the page, or occurs more than once (the message names the lines). Nothing was stored
+- **version_conflict:** `version` is not the page's current version, or the page changed while this call was running. Nothing was stored
+- **not_found:** Page does not exist
 
 ---
 

@@ -266,6 +266,7 @@ The registry includes a tool only if:
 | `wiki_recent_changes` | `WIKI_VIEW` |
 | `wiki_create` | `WIKI_CREATE` |
 | `wiki_update` | `WIKI_MODIFY` |
+| `wiki_edit` | `WIKI_MODIFY` |
 | `wiki_delete` | `WIKI_DELETE` |
 | `wiki_file_push` | `WIKI_CREATE`, `WIKI_MODIFY` |
 | `wiki_file_pull` | `WIKI_VIEW` |

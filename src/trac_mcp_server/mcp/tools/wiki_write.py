@@ -1,11 +1,12 @@
 """Write wiki tool handlers for MCP server.
 
-This module implements wiki write operations: create, update, and delete.
+This module implements wiki write operations: create, update, edit, and delete.
 All tools use async handlers with run_sync() to bridge synchronous TracClient calls,
 and structured error responses. Content is TracWiki and is stored
 byte-for-byte -- no converter sits in this path (ticket #69).
 """
 
+import difflib
 import logging
 import xmlrpc.client
 
@@ -25,6 +26,9 @@ from .source_format import reject_removed_conversion_args
 from .write_gate import TARGET_CAP_SCHEMA, gate_or_refuse
 
 logger = logging.getLogger(__name__)
+
+_MAX_EDITS = 50
+_MAX_DIFF_CHARS = 6000
 
 
 def _stored_readback_failed_lines(
@@ -164,7 +168,7 @@ WIKI_WRITE_TOOLS = [
     ),
     types.Tool(
         name="wiki_update",
-        description="Update an existing wiki page. Requires the version you read: it is checked against the page's current version immediately before the write, and a stale one is refused with version_conflict. Content is TracWiki and is stored byte-for-byte -- nothing is converted, so hand-authored markup survives exactly as written. If the result says the page WAS stored but its new version could not be read back, do not update it again. A 'possible overwrite' warning means the stored version is not version + 1: another write most likely landed just before this one and was replaced; inspect it with wiki_diff. Content identical to the stored page stores nothing and returns an \"unchanged\" result, not an error.",
+        description="Replace the whole content of an existing wiki page. To change, add or remove part of a page use wiki_edit, which leaves the rest untouched. Requires the version you read: it is checked against the page's current version immediately before the write, and a stale one is refused with version_conflict. Content is TracWiki and is stored byte-for-byte -- nothing is converted, so hand-authored markup survives exactly as written. If the result says the page WAS stored but its new version could not be read back, do not update it again. A 'possible overwrite' warning means the stored version is not version + 1: another write most likely landed just before this one and was replaced; inspect it with wiki_diff. Content identical to the stored page stores nothing and returns an \"unchanged\" result, not an error.",
         annotations=types.ToolAnnotations(
             readOnlyHint=False,
             destructiveHint=False,
@@ -214,6 +218,56 @@ WIKI_WRITE_TOOLS = [
                 }
             },
             "required": ["page_name"],
+        },
+    ),
+    types.Tool(
+        name="wiki_edit",
+        description="Change part of an existing wiki page: each edit replaces old_text, which must occur exactly once in the page, with new_text. The server reads the page and stores the result, so everything outside the edits stays byte-for-byte as it was; do not send the page content. To insert, repeat a neighbouring line in old_text and new_text; to delete, leave new_text empty. All edits are stored together as one new version, or none is. The result shows the stored change as a diff.",
+        annotations=types.ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "page_name": {
+                    "type": "string",
+                    "description": "Wiki page name to edit (required)",
+                },
+                "edits": {
+                    "type": "array",
+                    "description": "Edits, applied in order (required)",
+                    "minItems": 1,
+                    "maxItems": _MAX_EDITS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": {
+                                "type": "string",
+                                "description": "Text in the page, verbatim TracWiki as wiki_get shows it, with line breaks and enough context to occur only once",
+                            },
+                            "new_text": {
+                                "type": "string",
+                                "description": "Replacement, TracWiki; empty deletes old_text",
+                            },
+                        },
+                        "required": ["old_text", "new_text"],
+                    },
+                },
+                "version": {
+                    "type": "integer",
+                    "description": "Page version you read (optional): refuse the edit if the page has changed since",
+                    "minimum": 1,
+                },
+                "target_cap": TARGET_CAP_SCHEMA,
+                "comment": {
+                    "type": "string",
+                    "description": "Change comment (optional)",
+                },
+            },
+            "required": ["page_name", "edits"],
         },
     ),
 ]
@@ -488,6 +542,144 @@ async def _handle_update(
     )
 
 
+def _apply_edits(
+    content: str, edits: list[dict]
+) -> tuple[str, str | None]:
+    """Apply ``edits`` in order. Returns the new content and ``None``, or
+    the unchanged content and the reason why an edit does not apply."""
+    result = content
+    for number, edit in enumerate(edits, 1):
+        old = edit.get("old_text") if isinstance(edit, dict) else None
+        new = edit.get("new_text") if isinstance(edit, dict) else None
+        if not isinstance(old, str) or not old:
+            return content, f"edit {number}: old_text is required"
+        if not isinstance(new, str):
+            return content, f"edit {number}: new_text is required"
+        if old not in result and "\r\n" in result:
+            # The page stores CRLF line ends, the caller sees plain ones.
+            old = old.replace("\r\n", "\n").replace("\n", "\r\n")
+            new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+        # Overlapping matches count: replacing one of them is a guess too.
+        starts = []
+        at = result.find(old)
+        while at != -1:
+            starts.append(at)
+            at = result.find(old, at + 1)
+        if not starts:
+            return (
+                content,
+                f"edit {number}: old_text is not in the page",
+            )
+        if len(starts) > 1:
+            lines = [result.count("\n", 0, s) + 1 for s in starts]
+            shown = ", ".join(str(n) for n in lines[:10])
+            return content, (
+                f"edit {number}: old_text occurs {len(starts)} times "
+                f"(starting in lines {shown})"
+            )
+        at = starts[0]
+        result = result[:at] + new + result[at + len(old) :]
+    return result, None
+
+
+def _edit_diff(before: str, after: str) -> str:
+    """Unified diff of a stored edit, capped for the result text."""
+    diff = "\n".join(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            "before",
+            "after",
+            lineterm="",
+            n=1,
+        )
+    )
+    if len(diff) > _MAX_DIFF_CHARS:
+        diff = (
+            diff[:_MAX_DIFF_CHARS]
+            + "\n... diff cut; wiki_diff shows all of it"
+        )
+    return diff
+
+
+async def _handle_edit(
+    client: TracClient, args: dict
+) -> types.CallToolResult:
+    """Handle wiki_edit: replace passages, keep the rest of the page."""
+    page_name = args.get("page_name")
+    edits = args.get("edits")
+    version = args.get("version")
+
+    if not page_name:
+        return build_error_response(
+            "validation_error",
+            "page_name is required",
+            "Provide page_name parameter.",
+        )
+    if not isinstance(edits, list) or not edits:
+        return build_error_response(
+            "validation_error",
+            "edits is required",
+            "Provide edits as a list of {old_text, new_text}.",
+        )
+    if len(edits) > _MAX_EDITS:
+        return build_error_response(
+            "validation_error",
+            f"{len(edits)} edits, at most {_MAX_EDITS} are allowed",
+            "Split the change into several calls.",
+        )
+
+    # The version first, then the content of exactly that version: the
+    # write below is refused when another one lands in between.
+    try:
+        info = await run_sync(client.get_wiki_page_info, page_name)
+        current = info.get("version") if info else None
+        if current:
+            before = await run_sync(
+                client.get_wiki_page, page_name, current
+            )
+    except xmlrpc.client.Fault as e:
+        if classify_fault(e) != "not_found":
+            raise
+        current = None
+    if not current:
+        return build_error_response(
+            "not_found",
+            f"Wiki page '{page_name}' does not exist",
+            "Use wiki_search to find available pages.",
+        )
+    if version is not None and version != current:
+        return build_error_response(
+            "version_conflict",
+            f"Page has been modified. Current version is {current}, you read version {version}. Nothing was stored.",
+            f"Read it again with wiki_get(page_name='{page_name}').",
+        )
+
+    after, problem = _apply_edits(before, edits)
+    if problem is not None:
+        return build_error_response(
+            "validation_error",
+            f"{problem} (version {current}). Nothing was stored.",
+            "Copy old_text verbatim from wiki_get, with enough "
+            "neighbouring lines to occur exactly once.",
+        )
+
+    update_args = {
+        key: value
+        for key, value in args.items()
+        if key not in ("edits", "version")
+    }
+    result = await _handle_update(
+        client, {**update_args, "content": after, "version": current}
+    )
+    if result.isError or after == before:
+        return result
+    result.content.append(
+        types.TextContent(type="text", text=_edit_diff(before, after))
+    )
+    return result
+
+
 async def _handle_delete(
     client: TracClient, args: dict
 ) -> types.CallToolResult:
@@ -542,5 +734,10 @@ WIKI_WRITE_SPECS: list[ToolSpec] = [
         tool=WIKI_WRITE_TOOLS[2],
         permissions=frozenset({"WIKI_DELETE"}),
         handler=_handle_delete,
+    ),
+    ToolSpec(
+        tool=WIKI_WRITE_TOOLS[3],
+        permissions=frozenset({"WIKI_MODIFY"}),
+        handler=_handle_edit,
     ),
 ]

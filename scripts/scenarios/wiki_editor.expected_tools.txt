@@ -7,6 +7,7 @@ wiki_attachment_put
 wiki_conventions
 wiki_create
 wiki_diff
+wiki_edit
 wiki_file_detect_format
 wiki_file_pull
 wiki_file_push

@@ -94,14 +94,14 @@ class TestCursorEncoding(unittest.TestCase):
 class TestWikiTools(unittest.TestCase):
     """Test WIKI_TOOLS definitions."""
 
-    def test_thirteen_tools_defined(self):
-        """Test WIKI_TOOLS contains exactly 13 tools.
+    def test_fourteen_tools_defined(self):
+        """Test WIKI_TOOLS contains exactly 14 tools.
 
         5 read (wiki_get, wiki_search, wiki_recent_changes,
-        wiki_get_history, wiki_diff) + 1 conventions (wiki_conventions) + 3 write (create, update, delete) +
+        wiki_get_history, wiki_diff) + 1 conventions (wiki_conventions) + 4 write (create, update, edit, delete) +
         4 attachment (put, get, list, delete).
         """
-        self.assertEqual(len(WIKI_TOOLS), 13)
+        self.assertEqual(len(WIKI_TOOLS), 14)
 
     def test_tool_names(self):
         """Test tool names are correct."""

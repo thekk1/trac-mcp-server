@@ -2,7 +2,7 @@
 
 Every registered tool by area, one line each; parameters, results and examples are in [MCP Tools](mcp-tools.md).
 
-## Available Tools (55)
+## Available Tools (56)
 
 Every tool below also accepts an optional `instance` argument to route the call to another Trac project on the same host (or a named instance from config) instead of the default -- see [Multiple Instances](configuration.md#multiple-instances) -- except over HTTP with OIDC per-user auth (`TRAC_MCP_OIDC_RPC_URL`), where calls go only to the configured endpoint and the argument is not offered.
 
@@ -51,13 +51,14 @@ These four need the `tracrpc_comment` Trac plugin on the server (see [plugins/RE
 | `ticket_enum_list` | List enum values for a given enum type |
 | `ticket_enum_delete` | Delete an enum value (requires TICKET_ADMIN) |
 
-### Wiki (9)
+### Wiki (10)
 | Tool | Description |
 |------|-------------|
 | `wiki_get` | Get wiki page content as stored (TracWiki, byte-for-byte) |
 | `wiki_search` | Search wiki pages |
 | `wiki_create` | Create new wiki pages (content stored byte-for-byte) |
 | `wiki_update` | Update existing wiki pages (content stored byte-for-byte) |
+| `wiki_edit` | Replace passages of a wiki page; the rest stays byte-for-byte |
 | `wiki_delete` | Delete wiki pages |
 | `wiki_recent_changes` | List recent wiki changes |
 | `wiki_get_history` | Get version history for a wiki page |
